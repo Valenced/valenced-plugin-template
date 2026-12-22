@@ -3,16 +3,18 @@
 This repository is a starter monorepo for external Valenced plugins. Each plugin becomes one ZIP
 file. One repository can hold any number of plugins under `plugins/`, and theme plugins under `themes/`.
 
-A plugin has up to three parts. Its own `manifest.json` declares all of them:
+A plugin has up to four parts. Its own `manifest.json` declares all of them:
 
 - **`dist.android`** is native Kotlin code. The build compiles it to a DEXed JAR, and the plugin loader loads it with `DexClassLoader`.
+  This code runs early, before the JS bundle.
+- **`dist.ios`** is native Objective-C/Objective-C++ code (Logos `.xm` included). The build compiles it to a dylib, and the plugin loader loads it with `dlopen()`.
   This code runs early, before the JS bundle.
 - **`dist.script`** is the JavaScript bundle. The Valenced JS side runs it.
 
 ## Layout
 
-Each folder under `plugins/` is one plugin. A plugin is **native** when it has a `src/main` folder.
-A plugin is **JS-only** when it has only a JS entry file. A plugin can have both.
+Each folder under `plugins/` is one plugin. A plugin is **native** when it has a `src/main` folder (Android), a `src/ios` folder (iOS), or both.
+A plugin is **JS-only** when it has only a JS entry file. A plugin can have any combination.
 
 ```
 ├── plugins/
@@ -21,8 +23,9 @@ A plugin is **JS-only** when it has only a JS entry file. A plugin can have both
 │   │   ├── manifest.json          # id, metadata, dist.* paths
 │   │   ├── tsconfig.json          # the plugin's own type-check project
 │   │   ├── src/main/kotlin/com/example/plugin/MyPlugin.kt   # -> plugin.jar
+│   │   ├── src/ios/MyPlugin.xm    # -> plugin.dylib
 │   │   └── js/index.ts            # -> index.js
-│   ├── example-js-plugin/         # JS-only: no src/main, no dist.android
+│   ├── example-js-plugin/         # JS-only: no src/main or src/ios, no dist.android or dist.ios
 │   │   ├── manifest.json
 │   │   └── js/index.ts
 │   ├── example-library/           # Dependency example: the plugin others depend on
@@ -37,7 +40,7 @@ A plugin is **JS-only** when it has only a JS entry file. A plugin can have both
 The bundler looks for the JS entry in this order: `js/index.*`, then `src/index.*`, then `index.*` in the plugin folder.
 Each step accepts `.ts`, `.tsx`, `.js` and `.jsx`.
 
-To add a plugin, create `plugins/<name>/manifest.json` and add a `src/main` folder for native code, a JS entry file, or both.
+To add a plugin, create `plugins/<name>/manifest.json` and add a `src/main` folder (Android), a `src/ios` folder (iOS), a JS entry file, or any combination.
 
 Give each plugin a `tsconfig.json` that extends the shared settings:
 
@@ -52,6 +55,7 @@ or hidden types, don't leak into other plugins. A plugin without a `tsconfig.jso
 
 - **JDK 25 or later** and the **Android SDK**, with `build-tools` and `platform 36`.
   Don't forget to set `sdk.dir` in `local.properties`, or set the `ANDROID_HOME` environment variable.
+- **[Theos](https://theos.dev/)**, for iOS native plugins only. The build uses Theos' bundled clang, `ld64.lld`, `ldid` and Logos preprocessor, plus an iPhoneOS SDK from `$THEOS/sdks` (`iPhoneOS16.5.sdk` preferred, the newest available otherwise). Set `THEOS` to your Theos checkout, or pass `-PtheosPath=<dir>`. On macOS, Xcode provides the toolchain instead.
 - **[Bun](https://bun.com/)** or **[Node.js](https://nodejs.org/)**.
 - **The Valenced plugin API in your local Maven repository.** Run this in the [`Valenced/valenced`](https://github.com/Valenced/valenced) repository:
 
@@ -81,14 +85,15 @@ Build and package every plugin:
 ```
 
 The task writes one `build/dist/<id>@<version>.zip` per plugin. Each ZIP holds `manifest.json`, the
-dexed JAR of a native plugin, and the JS bundle of a plugin that has one. The version comes from
+dexed JAR of an Android native plugin, the dylib of an iOS native plugin, and the JS bundle of a plugin that has one. The version comes from
 `manifest.json`, so an artifact always states which version it holds.
 
 Build one plugin, or only one part of it:
 
 ```sh
 ./gradlew packageExamplePlugin              # one plugin -> build/dist/<id>@<version>.zip
-./gradlew :plugins:example-plugin:dexJar    # native only -> plugins/example-plugin/build/outputs/plugin/plugin.jar
+./gradlew :plugins:example-plugin:dexJar    # Android native only -> plugins/example-plugin/build/outputs/plugin/plugin.jar
+./gradlew :plugins:example-plugin:dylib     # iOS native only -> plugins/example-plugin/build/outputs/ios/plugin.dylib
 bun install                                 # install the dependencies
 bun run build                               # every JS bundle -> plugins/<name>/build/js/index.js
 bun run build example-plugin                # the JS bundle of one plugin
@@ -143,6 +148,9 @@ packages `assets/` into the ZIP.
     "android": {
       "path": "plugin.jar",         // relative to the plugin folder
       "class": "com.example.plugin.MyPlugin"  // the class that exposes the `plugin {}` val
+    },
+    "ios": {
+      "path": "plugin.dylib"        // relative to the plugin folder with no class
     }
   }
 }
@@ -236,7 +244,7 @@ Two dependency IDs are reserved.
   This dependency is **mandatory**. Constrain it to the API versions you tested, for example `">=1 <2"`.
 - **`discord`** resolves to the Discord app version, for example `>=355.0`.
 
-## Native plugins
+## Android Native plugins
 
 A native plugin is a **top-level `val`** that you build with the `plugin {}` DSL. You implement no
 interface, and you subclass nothing. The host reads the class that `dist.android.class` names, and
@@ -275,6 +283,80 @@ contain them.
 > **Note:** `d8` can print a `malformed kotlin.Metadata` warning. This warning is not fatal.
 > The SDK metadata library is older than the Kotlin compiler. `d8` still writes a correct DEX, and the DEX loads.
 > Only the rewrite of Kotlin reflection metadata stops.
+
+## iOS native plugins
+
+An iOS native plugin lives in `src/ios/` Logos files (`.x`/`.xm`, with `%hook`) run through Theos' Logos preprocessor with the libhooker generator, so you can patch Discord the same way tweaks do. Hooks resolve against ElleKit on the device. The build compiles them to an arm64 dylib and packages it at `dist.ios.path` in the ZIP. The 
+
+A native iOS plugin is a single exported C function. You implement no interface file and subclass nothing from the host. The host reads the binary that `dist.ios.path` names, opens it with `dlopen()`, and resolves the `ValencedPluginMain` symbol. There is no `dist.ios.class`: the dylib exports the factory directly, and you declare exactly one `ValencedPluginMain` per dylib. The object it returns must conform to the `Plugin` protocol (`-start:` required, `-stop:` optional).
+
+```objc
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+#import "Plugin.h"
+#import "Bridge.h"
+#import "Logger.h"
+
+@interface MyExamplePlugin : NSObject <Plugin>
+@end
+
+@implementation MyExamplePlugin
+
+- (void)start:(PluginScope *)scope {
+    ValencedLog(@"[%@] Loaded %@", scope.manifest.id, scope.manifest.name);
+
+    // Expose a native method callable from the plugin's JS side via the Valenced bridge.
+    // The host wraps the return value as { result: ... }, same as registerNativeMethod on Android.
+    RegisterNativeMethod(@"com.example.plugin.ping", ^id(NSArray *args) {
+        ValencedLog(@"[%@] ping(%@)", scope.manifest.id, args);
+        return @"pong";
+    });
+}
+
+- (void)stop:(PluginScope *)scope {
+    UnregisterNativeMethod(@"com.example.plugin.ping");
+    ValencedLog(@"[%@] Unloaded %@", scope.manifest.id, scope.manifest.id);
+}
+
+@end
+
+extern "C" __attribute__((visibility("default"))) id<Plugin> ValencedPluginMain(void) {
+    return [[MyExamplePlugin alloc] init];
+}
+```
+
+The headers live in `ios/include/` in this template. They are copies of `ios/Headers/` in the
+[`Valenced/valenced`](https://github.com/Valenced/valenced) repository. The build adds that folder and your
+`src/ios/` folder to the compiler's include path, so `#import "Plugin.h"` works as written above.
+
+`PluginScope` mirrors the Android scope where the platforms allow it: `manifest`, `pluginDir` (this plugin's
+extracted folder, where `assets/` lives), `storageDir` (preserved across updates, deleted on uninstall),
+`enabled`, `startedLate`, `dependencies` (your satisfied dependency chain), plus `appContext` (the shared `UIApplication`) and `appActivity` (the topmost view
+controller right now, or `nil` before a window exists), and the same `requireReload`/`stop`/`disable` lifecycle calls.
+
+Bridge handlers run off the main thread, synchronously. Do UI work on the main queue, like
+`plugins/example-plugin/src/ios/MyPlugin.xm` does for its `alert` method.
+
+The host provides the Valenced API, the bridge handler registry, Foundation and UIKit at runtime. The
+build links with `-undefined dynamic_lookup`, so the dylib must not bundle those implementations. It also
+cannot be unloaded: `stop:` runs when the plugin stops, but dyld keeps the code resident for the session.
+Unregister every bridge method in `stop:`.
+
+Class visibility works like Android's class loaders. The Objective-C runtime is process-wide and dylibs
+cannot be unloaded, so when a plugin's dylib loads the loader records which classes its image registered.
+Your scope then carries the satisfied dependency chain, like Android's linked dependencies:
+`[scope hasDependency:@"com.example.library"]` probes an optional dependency, and
+`[scope dependencyClass:@"com.example.library" name:@"CELibraryGreeter"]` returns that plugin's class only
+when the plugin is in your chain. Classes from plugins outside your chain stay invisible through this API,
+and stopping a plugin drops its classes from every chain.
+
+One difference remains. Class names are still process-wide, so `NSClassFromString` is ambiguous when two
+plugins define a class with the same name (the loader logs a collision when that happens). Prefix every
+class you define with a plugin-unique prefix to avoid it.
+
+A plugin that declares `dist.ios` but ships no dylib at that path fails to load with a load error. A plugin
+that declares nothing loads its JS half only.
 
 ## Distribution
 

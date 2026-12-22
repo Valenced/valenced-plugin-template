@@ -16,6 +16,7 @@ permissions:
   contents: write
 
 env:
+  THEOS: ${{ github.workspace }}/theos
   # Branch holding the pool. Set the POOL_BRANCH repository variable to move it.
   POOL_BRANCH: ${{ vars.POOL_BRANCH }}
   # Set the PAGES_BASE_URL repository variable when the pool is served from a custom domain.
@@ -45,6 +46,14 @@ jobs:
       - name: Plan releases
         id: plan
         run: .github/scripts/plan-releases.sh
+
+      - name: Install Theos
+        if: steps.plan.outputs.count != '0'
+        run: |
+          git clone --depth 1 --filter=blob:none --no-checkout https://github.com/theos/theos "$THEOS"
+          git -C "$THEOS" sparse-checkout set bin sdks/iPhoneOS16.5.sdk toolchain/linux/iphone/bin
+          git -C "$THEOS" checkout
+          git -C "$THEOS" submodule update --init --depth 1 vendor/logos vendor/include vendor/lib
 
       - name: Build plugins
         if: steps.plan.outputs.count != '0'

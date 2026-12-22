@@ -11,6 +11,7 @@ on:
       - 'themes/**'
       - 'cli/**'
       - '.github/**'
+      - 'ios/**'
       - 'repo.config.json'
       - '*.gradle.kts'
       - 'gradle/**'
@@ -41,6 +42,15 @@ jobs:
 
       - name: Lint the workflow scripts
         run: shellcheck .github/scripts/*.sh
+
+      - name: Install Theos
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          git clone --depth 1 --filter=blob:none --no-checkout https://github.com/theos/theos "$THEOS"
+          git -C "$THEOS" sparse-checkout set bin sdks/iPhoneOS16.5.sdk toolchain/linux/iphone/bin
+          git -C "$THEOS" checkout
+          git -C "$THEOS" submodule update --init --depth 1 vendor/logos vendor/include vendor/lib
 
       - name: Build all plugins
         run: ./gradlew --no-daemon packageAllPlugins

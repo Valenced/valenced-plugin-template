@@ -35,7 +35,7 @@ export default plugin({
 // Declare the contract for native bridge methods
 declare module '@valenced/modules/native' {
 	export interface NativeMethods {
-		'com.example.plugin.ping': [args: any[], returnValue: null]
+		'com.example.plugin.ping': [args: any[], returnValue: string]
 		'com.example.plugin.alert': [
 			args: [title: string, message: string, negativeButton?: string],
 			returnValue: null,

@@ -22,6 +22,9 @@
 		"android": {
 			"path": "plugin.jar",
 			"class": "com.example.plugin.MyPlugin"
+		},
+		"ios": {
+			"path": "plugin.dylib"
 		}
 	}
 }

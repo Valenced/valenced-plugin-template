@@ -57,6 +57,7 @@ data class PluginDef(
     val version: String,
     val jarName: String?,
     val scriptName: String?,
+    val dylibName: String?,
 )
 
 val pluginRoots = listOf("plugins", "themes")
@@ -69,7 +70,8 @@ val pluginDefs = pluginRoots.flatMap { file(it).listFiles().orEmpty().sortedBy(F
         val id = manifest.str("id") ?: return@mapNotNull null
         val version = manifest.str("version") ?: return@mapNotNull null
         val dist = manifest.obj("dist").orEmpty()
-        PluginDef(dir, id, version, dist.obj("android")?.str("path"), dist.str("script"))
+        val dylibName = dist.obj("ios")?.str("path")
+        PluginDef(dir, id, version, dist.obj("android")?.str("path"), dist.str("script"), dylibName)
     }
 
 // ---------------------------------------------------------------------------------------------
@@ -159,105 +161,234 @@ fun findJsTool(): JsTool? {
 // ---------------------------------------------------------------------------------------------
 
 configure(subprojects.filter { project -> pluginRoots.any { project.path.startsWith(":$it:") } }) {
-    // AGP 9 has built-in Kotlin support, so org.jetbrains.kotlin.android isn't applied.
-    pluginManager.apply(androidLibraryPluginId)
-
-    extensions.configure<LibraryExtension> {
-        namespace = "valenced.plugin." + name.replace(Regex("[^A-Za-z0-9]"), "_")
-        compileSdk = compileSdkVer.toInt()
-        defaultConfig { minSdk = minSdkVer.toInt() }
-        compileOptions {
-            sourceCompatibility = JavaVersion.toVersion(javaVer)
-            targetCompatibility = JavaVersion.toVersion(javaVer)
-        }
-        sourceSets {
-            named("main") { kotlin.directories += "src/main/kotlin" }
-        }
-    }
-
-    extensions.configure<KotlinAndroidProjectExtension> {
-        jvmToolchain(javaVer.toInt())
-    }
-
-    // AGP's lint tasks require the module's build.gradle as an input, which these script-less modules don't have.
-    // There is nothing to lint here anyway.
-    tasks.configureEach {
-        if (name.contains("Lint") || name.startsWith("lint")) enabled = false
-    }
-
-    dependencies {
-        // Provided at runtime by the host, so never bundled
-        add("compileOnly", valencedApiDep)
-        add("compileOnly", xposedApiDep)
-        add("compileOnly", coroutinesDep)
-    }
-
-    val androidExt = extensions.getByType<LibraryExtension>()
-    val sdkDirProvider = extensions.getByType<LibraryAndroidComponentsExtension>().sdkComponents.sdkDirectory
     val execOps = objects.newInstance<ExecOpsProvider>().execOps
 
-    tasks.register("dexJar") {
-        group = "valenced"
-        description = "Compiles this plugin into a DEX-containing JAR loadable by DexClassLoader."
-        dependsOn("compileReleaseKotlin", "compileReleaseJavaWithJavac")
-        mustRunAfter(cleanTasks)
+    // Android native half. Plugins without src/main never get the Android library plugin.
+    if (file("src/main").isDirectory) {
+        // AGP 9 has built-in Kotlin support, so org.jetbrains.kotlin.android isn't applied.
+        pluginManager.apply(androidLibraryPluginId)
 
-        // Only this module's own classes are DEXed. Dependencies compileOnly.
-        val classDirs = files(
-            // AGP 9 built-in Kotlin output, then the pre-AGP 9 location
-            layout.buildDirectory.dir("intermediates/built_in_kotlinc/release/compileReleaseKotlin/classes"),
-            layout.buildDirectory.dir("tmp/kotlin-classes/release"),
-            layout.buildDirectory.dir("intermediates/javac/release/classes"),
-        )
-        inputs.files(classDirs).withPropertyName("classDirs").optional()
-
-        // Java resources are packaged as-is, so the plugin can read them through its class loader.
-        val resources = fileTree("src/main/resources")
-        inputs.files(resources).withPropertyName("resources").optional()
-
-        val outJar = layout.buildDirectory.file("outputs/plugin/plugin.jar")
-        outputs.file(outJar).withPropertyName("dexJar")
-
-        val buildToolsVersion = androidExt.buildToolsVersion
-
-        doLast {
-            val classFiles = classDirs.asFileTree.matching { include("**/*.class") }.files
-            if (classFiles.isEmpty()) error("No compiled classes found to dex in $path.")
-
-            val sdkDir = sdkDirProvider.get().asFile
-            // Use newest d8 as the AGP-default build-tools could ship one too old for class files from a newer toolchain
-            val d8 = File(sdkDir, "build-tools").listFiles()
-                ?.sortedByDescending(File::getName)
-                ?.map { File(it, "d8") }
-                ?.firstOrNull(File::isFile)
-                ?: file("$sdkDir/build-tools/$buildToolsVersion/d8")
-            val androidJar = file("$sdkDir/platforms/android-$compileSdkVer/android.jar")
-            require(d8.exists()) { "d8 not found at $d8" }
-            require(androidJar.exists()) { "android.jar not found at $androidJar" }
-
-            val out = outJar.get().asFile
-            out.parentFile.mkdirs()
-            execOps.exec {
-                commandLine(
-                    d8.absolutePath,
-                    "--min-api", minSdkVer,
-                    "--lib", androidJar.absolutePath,
-                    "--output", out.absolutePath,
-                    *classFiles.map { it.absolutePath }.toTypedArray(),
-                )
+        extensions.configure<LibraryExtension> {
+            namespace = "valenced.plugin." + name.replace(Regex("[^A-Za-z0-9]"), "_")
+            compileSdk = compileSdkVer.toInt()
+            defaultConfig { minSdk = minSdkVer.toInt() }
+            compileOptions {
+                sourceCompatibility = JavaVersion.toVersion(javaVer)
+                targetCompatibility = JavaVersion.toVersion(javaVer)
             }
+            sourceSets {
+                named("main") { kotlin.directories += "src/main/kotlin" }
+            }
+        }
 
-            if (!resources.isEmpty) {
-                FileSystems.newFileSystem(out.toPath()).use { jar ->
-                    resources.visit {
-                        val target = jar.getPath(relativePath.pathString)
-                        if (isDirectory) Files.createDirectories(target)
-                        else Files.copy(file.toPath(), target)
+        extensions.configure<KotlinAndroidProjectExtension> {
+            jvmToolchain(javaVer.toInt())
+        }
+
+        tasks.configureEach {
+            if (name.contains("Lint") || name.startsWith("lint")) enabled = false
+        }
+
+        dependencies {
+            // Provided at runtime by the host, so never bundled
+            add("compileOnly", valencedApiDep)
+            add("compileOnly", xposedApiDep)
+            add("compileOnly", coroutinesDep)
+        }
+
+        val androidExt = extensions.getByType<LibraryExtension>()
+        val sdkDirProvider = extensions.getByType<LibraryAndroidComponentsExtension>().sdkComponents.sdkDirectory
+
+        tasks.register("dexJar") {
+            group = "valenced"
+            description = "Compiles this plugin into a DEX-containing JAR loadable by DexClassLoader."
+            dependsOn("compileReleaseKotlin", "compileReleaseJavaWithJavac")
+            mustRunAfter(cleanTasks)
+
+            val classDirs = files(
+                layout.buildDirectory.dir("intermediates/built_in_kotlinc/release/compileReleaseKotlin/classes"),
+                layout.buildDirectory.dir("tmp/kotlin-classes/release"),
+                layout.buildDirectory.dir("intermediates/javac/release/classes"),
+            )
+            inputs.files(classDirs).withPropertyName("classDirs").optional()
+
+            val resources = fileTree("src/main/resources")
+            inputs.files(resources).withPropertyName("resources").optional()
+
+            val outJar = layout.buildDirectory.file("outputs/plugin/plugin.jar")
+            outputs.file(outJar).withPropertyName("dexJar")
+
+            val buildToolsVersion = androidExt.buildToolsVersion
+
+            doLast {
+                val classFiles = classDirs.asFileTree.matching { include("**/*.class") }.files
+                if (classFiles.isEmpty()) error("No compiled classes found to dex in $path.")
+
+                val sdkDir = sdkDirProvider.get().asFile
+                val d8 = File(sdkDir, "build-tools").listFiles()
+                    ?.sortedByDescending(File::getName)
+                    ?.map { File(it, "d8") }
+                    ?.firstOrNull(File::isFile)
+                    ?: file("$sdkDir/build-tools/$buildToolsVersion/d8")
+                val androidJar = file("$sdkDir/platforms/android-$compileSdkVer/android.jar")
+                require(d8.exists()) { "d8 not found at $d8" }
+                require(androidJar.exists()) { "android.jar not found at $androidJar" }
+
+                val out = outJar.get().asFile
+                out.parentFile.mkdirs()
+                execOps.exec {
+                    commandLine(
+                        d8.absolutePath,
+                        "--min-api", minSdkVer,
+                        "--lib", androidJar.absolutePath,
+                        "--output", out.absolutePath,
+                        *classFiles.map { it.absolutePath }.toTypedArray(),
+                    )
+                }
+
+                if (!resources.isEmpty) {
+                    FileSystems.newFileSystem(out.toPath()).use { jar ->
+                        resources.visit {
+                            val target = jar.getPath(relativePath.pathString)
+                            if (isDirectory) Files.createDirectories(target)
+                            else Files.copy(file.toPath(), target)
+                        }
                     }
                 }
-            }
 
-            logger.lifecycle("Dexed $path -> ${out.relativeTo(rootProject.projectDir)}")
+                logger.lifecycle("Dexed $path -> ${out.relativeTo(rootProject.projectDir)}")
+            }
+        }
+    }
+
+    if (file("src/ios").isDirectory) {
+        val iosDir = file("src/ios")
+        val iosSources = fileTree(iosDir) { include("**/*.m", "**/*.mm", "**/*.x", "**/*.xm") }
+
+        tasks.register("dylib") {
+            group = "valenced"
+            description = "Compiles this plugin's iOS sources into a dylib loadable by the Valenced iOS loader."
+            mustRunAfter(cleanTasks)
+
+            inputs.files(iosSources).withPropertyName("iosSources")
+            val outDylib = layout.buildDirectory.file("outputs/ios/plugin.dylib")
+            outputs.file(outDylib).withPropertyName("dylib")
+
+            doLast {
+                val theos = File(
+                    (findProperty("theosPath") as String?)
+                        ?: System.getenv("THEOS")
+                        ?: File(System.getProperty("user.home"), "theos").absolutePath,
+                )
+                require(theos.isDirectory) {
+                    "Theos not found at $theos. Install Theos or pass -PtheosPath=<dir> (or set THEOS)."
+                }
+
+                fun sdkVersionParts(name: String): List<Int> =
+                    Regex("iPhoneOS([0-9.]+)\\.sdk").find(name)?.groupValues?.get(1)
+                        ?.split('.')?.mapNotNull(String::toIntOrNull) ?: listOf(0)
+
+                val pinnedSdk = theos.resolve("sdks/iPhoneOS16.5.sdk").takeIf(File::isDirectory)
+                val sdk = (findProperty("iosSdk") as String?)?.let(::File)
+                    ?: pinnedSdk
+                    ?: theos.resolve("sdks").listFiles()
+                        ?.filter { it.isDirectory && it.name.startsWith("iPhoneOS") && it.name.endsWith(".sdk") }
+                        ?.maxWithOrNull { a, b ->
+                            val pa = sdkVersionParts(a.name)
+                            val pb = sdkVersionParts(b.name)
+                            var result = 0
+                            for (i in 0 until maxOf(pa.size, pb.size)) {
+                                result = pa.getOrElse(i) { 0 }.compareTo(pb.getOrElse(i) { 0 })
+                                if (result != 0) break
+                            }
+                            result
+                        }
+                    ?: error("No iPhoneOS SDK under $theos/sdks. Pass -PiosSdk=<path to iPhoneOS*.sdk>.")
+                val sdkVersion = Regex("iPhoneOS([0-9.]+)\\.sdk").find(sdk.name)?.groupValues?.get(1) ?: "16.5"
+
+                val hostTag = if (System.getProperty("os.name").equals("Mac OS X", ignoreCase = true)) "macos" else "linux"
+                val toolchainBin = theos.resolve("toolchain/$hostTag/iphone/bin")
+                fun tool(name: String, override: String?, vararg fallbacks: String): File {
+                    override?.let { candidate ->
+                        val file = File(candidate)
+                        if (file.isFile) return file
+                    }
+                    val bundled = toolchainBin.resolve(name)
+                    if (bundled.isFile) return bundled
+                    for (fallback in fallbacks) {
+                        val file = File("/usr/bin/$fallback")
+                        if (file.isFile) return file
+                    }
+                    return System.getenv("PATH").orEmpty().split(File.pathSeparator)
+                        .map { File(it, name) }.firstOrNull(File::isFile)
+                        ?: error("$name not found (looked in $toolchainBin and PATH). Install Theos or the tool itself.")
+                }
+
+                val clang = tool("clang++", findProperty("clangPath") as String?)
+                val ld64 = tool("ld64.lld", null, "ld")
+                val ldid = tool("ldid", findProperty("ldidPath") as String?)
+
+                val workDir = layout.buildDirectory.dir("tmp/iosDylib").get().asFile
+                workDir.deleteRecursively()
+                val logosDir = workDir.resolve("logos").apply { mkdirs() }
+
+                fun logos(source: File): File {
+                    val out = logosDir.resolve(source.nameWithoutExtension + ".mm")
+                    val stdout = java.io.ByteArrayOutputStream()
+                    execOps.exec {
+                        commandLine(
+                            "perl", theos.resolve("bin/logos.pl").absolutePath,
+                            "-c", "generator=libhooker",
+                            source.absolutePath,
+                        )
+                        standardOutput = stdout
+                    }
+                    out.writeBytes(stdout.toByteArray())
+                    return out
+                }
+
+                val objects = iosSources.files.sorted().map { source ->
+                    val compileSource = if (source.extension in setOf("x", "xm")) logos(source) else source
+                    val flatName = source.relativeTo(iosDir).path.replace(File.separatorChar, '_')
+                    val obj = workDir.resolve(flatName.removeSuffix("." + source.extension) + ".o")
+                    execOps.exec {
+                        commandLine(
+                            clang.absolutePath,
+                            "-target", "arm64-apple-ios14.0",
+                            "-isysroot", sdk.absolutePath,
+                            "-fobjc-arc", "-fblocks",
+                            "-I", rootProject.file("ios/include").absolutePath,
+                            "-I", iosDir.absolutePath,
+                            "-I", theos.resolve("vendor/include").absolutePath,
+                            "-c", compileSource.absolutePath, "-o", obj.absolutePath,
+                        )
+                    }
+                    obj
+                }
+                require(objects.isNotEmpty()) { "No iOS sources (.m/.mm/.x/.xm) found in $iosDir." }
+
+                val out = outDylib.get().asFile
+                out.parentFile.mkdirs()
+                execOps.exec {
+                    commandLine(
+                        ld64.absolutePath,
+                        "-dylib", "-arch", "arm64",
+                        "-platform_version", "ios", "14.0", sdkVersion,
+                        "-undefined", "dynamic_lookup",
+                        "-syslibroot", sdk.absolutePath,
+                        "-L", theos.resolve("vendor/lib").absolutePath,
+                        "-rpath", "/var/jb/usr/lib",
+                        "-rpath", "@loader_path/.jbroot/usr/lib",
+                        "-o", out.absolutePath,
+                        *objects.map(File::getAbsolutePath).toTypedArray(),
+                        "-framework", "Foundation", "-framework", "UIKit",
+                        "-lhooker", "-lblackjack",
+                    )
+                }
+                execOps.exec { commandLine(ldid.absolutePath, "-S", out.absolutePath) }
+
+                logger.lifecycle("Built $path -> ${out.relativeTo(rootProject.projectDir)}")
+            }
         }
     }
 }
@@ -351,7 +482,7 @@ val packageAllPlugins = tasks.register("packageAllPlugins") {
     description = "Builds and packages every plugin into build/dist/<id>@<version>.zip."
 }
 
-pluginDefs.forEach { (dir, id, version, jarName, scriptName) ->
+pluginDefs.forEach { (dir, id, version, jarName, scriptName, dylibName) ->
     val pkg = tasks.register<Zip>("package${taskSuffix(dir.name)}") {
         group = "valenced"
         description = "Packages '$id' into a distributable ZIP."
@@ -366,6 +497,14 @@ pluginDefs.forEach { (dir, id, version, jarName, scriptName) ->
             dependsOn("$nativePath:dexJar")
             from(provider { project(nativePath).tasks.named("dexJar").get().outputs.files.singleFile }) {
                 rename { jarName }
+            }
+        }
+
+        if (dylibName != null && File(dir, "src/ios").isDirectory) {
+            val nativePath = ":${dir.parentFile.name}:${dir.name}"
+            dependsOn("$nativePath:dylib")
+            from(provider { project(nativePath).tasks.named("dylib").get().outputs.files.singleFile }) {
+                rename { dylibName }
             }
         }
 
